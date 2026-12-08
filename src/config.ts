@@ -4,6 +4,15 @@ import dotenv from "dotenv";
 // Load environment variables from .env file
 dotenv.config();
 
+export interface SyncTargetConfig {
+    id: string;
+    label: string;
+    api: AgentConfig["api"];
+    startDate?: string;
+    registeredOnly: boolean;
+    employeeCodes: string[];
+}
+
 export interface AgentConfig {
     sql: {
         server: string;
@@ -40,6 +49,7 @@ export interface AgentConfig {
         stateFile: string;
         dbFile: string;
     };
+    targets?: SyncTargetConfig[];
     health: {
         host: string;
         port: number;
@@ -50,6 +60,13 @@ export interface AgentConfig {
         dir: string;
         maxFiles: number;
     };
+}
+
+function parseEmployeeCodes(raw?: string): string[] {
+    return (raw || "")
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
 }
 
 export function loadConfig(): AgentConfig {
@@ -63,8 +80,73 @@ export function loadConfig(): AgentConfig {
         );
     }
 
+    const hrmsApiUrl = (process.env.HRMS_API_URL || "").trim();
+    if (hrmsApiUrl && isProd && !hrmsApiUrl.startsWith("https://")) {
+        throw new Error(
+            `Security violation: Non-HTTPS HRMS API URL is prohibited in production: ${hrmsApiUrl}`
+        );
+    }
+
     const dataDir = path.resolve(process.env.DATA_DIR || "./data");
     const logsDir = path.resolve(process.env.LOG_DIR || "./logs");
+
+    const primaryApi: AgentConfig["api"] = {
+        url: apiUrl,
+        apiKey: process.env.API_KEY || "",
+        deviceId: process.env.DEVICE_ID || "office-essl",
+        timeoutMs: parseInt(process.env.API_TIMEOUT_MS || "20000", 10),
+        maxRetries: parseInt(process.env.API_MAX_RETRIES || "5", 10),
+        initialRetryDelayMs: parseInt(process.env.API_RETRY_DELAY_MS || "5000", 10),
+        maxRetryDelayMs: parseInt(process.env.API_MAX_RETRY_DELAY_MS || "120000", 10),
+    };
+
+    const primarySync: AgentConfig["sync"] = {
+        intervalMs: parseInt(process.env.SYNC_INTERVAL || "30000", 10),
+        batchSize: parseInt(process.env.BATCH_SIZE || "1000", 10),
+        timezone: process.env.TIMEZONE || "Asia/Kolkata",
+        startDate: process.env.SYNC_START_DATE || "",
+        registeredOnly: process.env.SYNC_REGISTERED_ONLY !== "false",
+        employeeCodes: parseEmployeeCodes(process.env.SYNC_EMPLOYEE_CODES),
+        dataPath: dataDir,
+        stateFile: path.join(dataDir, "sync-state.json"),
+        dbFile: path.join(dataDir, "sync-state.db"),
+    };
+
+    const targets: SyncTargetConfig[] = [
+        {
+            id: "primary",
+            label: "ESS Access Manager",
+            api: primaryApi,
+            startDate: primarySync.startDate,
+            registeredOnly: primarySync.registeredOnly,
+            employeeCodes: primarySync.employeeCodes,
+        },
+    ];
+
+    if (hrmsApiUrl) {
+        targets.push({
+            id: "hrms",
+            label: "HRMS",
+            api: {
+                url: hrmsApiUrl,
+                apiKey: process.env.HRMS_API_KEY || primaryApi.apiKey,
+                deviceId: process.env.HRMS_DEVICE_ID || primaryApi.deviceId,
+                timeoutMs: parseInt(process.env.HRMS_API_TIMEOUT_MS || String(primaryApi.timeoutMs), 10),
+                maxRetries: parseInt(process.env.HRMS_API_MAX_RETRIES || String(primaryApi.maxRetries), 10),
+                initialRetryDelayMs: parseInt(
+                    process.env.HRMS_API_RETRY_DELAY_MS || String(primaryApi.initialRetryDelayMs),
+                    10
+                ),
+                maxRetryDelayMs: parseInt(
+                    process.env.HRMS_API_MAX_RETRY_DELAY_MS || String(primaryApi.maxRetryDelayMs),
+                    10
+                ),
+            },
+            startDate: process.env.HRMS_SYNC_START_DATE ?? "2026-01-01",
+            registeredOnly: process.env.HRMS_SYNC_REGISTERED_ONLY !== "false",
+            employeeCodes: parseEmployeeCodes(process.env.HRMS_SYNC_EMPLOYEE_CODES),
+        });
+    }
 
     return {
         sql: {
@@ -82,29 +164,9 @@ export function loadConfig(): AgentConfig {
                 idleTimeoutMillis: 30000,
             },
         },
-        api: {
-            url: apiUrl,
-            apiKey: process.env.API_KEY || "",
-            deviceId: process.env.DEVICE_ID || "office-essl",
-            timeoutMs: parseInt(process.env.API_TIMEOUT_MS || "20000", 10),
-            maxRetries: parseInt(process.env.API_MAX_RETRIES || "5", 10),
-            initialRetryDelayMs: parseInt(process.env.API_RETRY_DELAY_MS || "5000", 10),
-            maxRetryDelayMs: parseInt(process.env.API_MAX_RETRY_DELAY_MS || "120000", 10),
-        },
-        sync: {
-            intervalMs: parseInt(process.env.SYNC_INTERVAL || "30000", 10),
-            batchSize: parseInt(process.env.BATCH_SIZE || "1000", 10),
-            timezone: process.env.TIMEZONE || "Asia/Kolkata",
-            startDate: process.env.SYNC_START_DATE || "",
-            registeredOnly: process.env.SYNC_REGISTERED_ONLY !== "false",
-            employeeCodes: (process.env.SYNC_EMPLOYEE_CODES || "")
-                .split(",")
-                .map((s) => s.trim().toUpperCase())
-                .filter(Boolean),
-            dataPath: dataDir,
-            stateFile: path.join(dataDir, "sync-state.json"),
-            dbFile: path.join(dataDir, "sync-state.db"),
-        },
+        api: primaryApi,
+        sync: primarySync,
+        targets,
         health: {
             host: process.env.HEALTH_HOST || "127.0.0.1",
             port: parseInt(process.env.HEALTH_PORT || "8765", 10),

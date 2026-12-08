@@ -16,18 +16,83 @@ async function main() {
     const logger = getLogger(config.logging);
 
     const db = new SqlServerDatabase(config.sql, logger);
-    const stateManager = new StateManager(config.sync.dataPath, logger);
-    const apiClient = new ApiClient(config.api, logger);
-    const batchSender = new BatchSender(apiClient, config.api.deviceId, logger);
-    const syncEngine = new SyncEngine(config, db, stateManager, batchSender, logger, apiClient);
-    const healthServer = new HealthServer(config, db, stateManager, syncEngine, apiClient, logger);
+
+    const targets = config.targets && config.targets.length > 0
+        ? config.targets
+        : [{
+            id: "primary",
+            label: "ESS Access Manager",
+            api: config.api,
+            startDate: config.sync.startDate,
+            registeredOnly: config.sync.registeredOnly,
+            employeeCodes: config.sync.employeeCodes,
+        }];
+
+    const pipelines = targets.map((target) => {
+        const stateManager = new StateManager(config.sync.dataPath, logger, target.id);
+        const apiClient = new ApiClient(target.api, logger, target.label);
+        const batchSender = new BatchSender(apiClient, target.api.deviceId, logger, target.label);
+        const syncEngine = new SyncEngine(config, db, stateManager, batchSender, logger, apiClient, {
+            id: target.id,
+            label: target.label,
+            startDate: target.startDate,
+            registeredOnly: target.registeredOnly,
+            employeeCodes: target.employeeCodes,
+        });
+        return {
+            id: target.id,
+            label: target.label,
+            target,
+            stateManager,
+            apiClient,
+            batchSender,
+            syncEngine,
+        };
+    });
+
+    const primaryPipeline = pipelines[0];
+    const healthServer = new HealthServer(
+        config,
+        db,
+        primaryPipeline.stateManager,
+        primaryPipeline.syncEngine,
+        primaryPipeline.apiClient,
+        logger,
+        pipelines
+    );
+
+    const getFlagValue = (flag: string): string | undefined => {
+        const idx = args.indexOf(flag);
+        if (idx !== -1 && idx + 1 < args.length) {
+            return args[idx + 1];
+        }
+        return undefined;
+    };
+
+    const targetFilter = getFlagValue("--target");
+    const selectedPipelines = targetFilter
+        ? pipelines.filter((p) => p.id === targetFilter)
+        : pipelines;
+
+    if (targetFilter && selectedPipelines.length === 0) {
+        logger.error(`Unknown target '${targetFilter}'. Available targets: ${pipelines.map((p) => p.id).join(", ")}`);
+        process.exit(1);
+    }
+
+    const closeAllStateManagers = () => {
+        for (const p of pipelines) {
+            p.stateManager.close();
+        }
+    };
 
     const gracefulShutdown = async (signal: string) => {
         logger.info(`Received ${signal}. Performing graceful shutdown...`);
-        syncEngine.stop();
+        for (const p of pipelines) {
+            p.syncEngine.stop();
+        }
         healthServer.stop();
         await db.disconnect();
-        stateManager.close();
+        closeAllStateManagers();
         logger.info("Application shutdown complete.");
         process.exit(0);
     };
@@ -46,37 +111,44 @@ async function main() {
             case "status": {
                 // Section 29: Diagnostic status command
                 const isSqlConnected = await db.testConnection();
-                const vpsHealth = await apiClient.checkHealth();
-                const state = stateManager.getState();
-                let pendingCount = 0;
-
-                if (isSqlConnected.ok) {
-                    const cursor = state.initialized && state.lastLogDateTime ? {
-                        lastLogDateTime: state.lastLogDateTime,
-                        lastEmpCode: state.lastEmpCode!,
-                        lastDirection: state.lastDirection!,
-                        lastDeviceName: state.lastDeviceName!,
-                    } : null;
-                    const allowed = await syncEngine.getAllowedEmployees();
-                    pendingCount = await db.getPendingCount(cursor, allowed, config.sync.startDate || undefined);
-                }
 
                 console.log("\n==========================================");
                 console.log("       eSSL Attendance Agent Status       ");
                 console.log("==========================================");
-                console.log(`Service:             ${state.initialized ? "Initialized" : "Pending First Run"}`);
                 console.log(`SQL Server:          ${isSqlConnected.ok ? "Connected" : `Disconnected (${isSqlConnected.message})`}`);
                 console.log(`Database:            ${config.sql.database}`);
                 console.log(`Table:               dbo.GREYTIP`);
-                console.log(`VPS:                 ${vpsHealth.ok ? "Connected" : `Disconnected (${vpsHealth.message})`}`);
-                console.log(`Last successful sync:${state.lastSuccessfulSync ? new Date(state.lastSuccessfulSync).toLocaleString() : "Never"}`);
-                console.log(`Records synchronized:${state.totalSent.toLocaleString()}`);
-                console.log(`Current batch:       0`);
-                console.log(`Pending:             ${pendingCount > 0 ? `Yes (${pendingCount.toLocaleString()} records)` : "No"}`);
+
+                for (const p of selectedPipelines) {
+                    const vpsHealth = await p.apiClient.checkHealth();
+                    const state = p.stateManager.getState();
+                    let pendingCount = 0;
+
+                    if (isSqlConnected.ok) {
+                        const cursor = state.initialized && state.lastLogDateTime ? {
+                            lastLogDateTime: state.lastLogDateTime,
+                            lastEmpCode: state.lastEmpCode!,
+                            lastDirection: state.lastDirection!,
+                            lastDeviceName: state.lastDeviceName!,
+                        } : null;
+                        const allowed = await p.syncEngine.getAllowedEmployees();
+                        pendingCount = await db.getPendingCount(cursor, allowed, p.target.startDate || undefined);
+                    }
+
+                    console.log("------------------------------------------");
+                    console.log(`Target:              ${p.label} (${p.id})`);
+                    console.log(`API URL:             ${p.target.api.url}`);
+                    console.log(`Start Date:          ${p.target.startDate || "All history"}`);
+                    console.log(`Service:             ${state.initialized ? "Initialized" : "Pending First Run"}`);
+                    console.log(`Server Health:       ${vpsHealth.ok ? "Connected" : `Disconnected (${vpsHealth.message})`}`);
+                    console.log(`Last successful sync:${state.lastSuccessfulSync ? new Date(state.lastSuccessfulSync).toLocaleString() : "Never"}`);
+                    console.log(`Records synchronized:${state.totalSent.toLocaleString()}`);
+                    console.log(`Pending:             ${pendingCount > 0 ? `Yes (${pendingCount.toLocaleString()} records)` : "No"}`);
+                }
                 console.log("==========================================\n");
 
                 await db.disconnect();
-                stateManager.close();
+                closeAllStateManagers();
                 process.exit(0);
                 break;
             }
@@ -85,24 +157,24 @@ async function main() {
                 const isDryRun = args.includes("--dry-run");
                 const isFullSync = args.includes("--full");
 
-                if (isDryRun) {
-                    // Section 28: Dry Run
-                    await syncEngine.runDryRun();
-                } else {
-                    if (isFullSync) {
-                        // Section 27: Full synchronization
-                        logger.warn("Initiating FULL synchronization...");
-                        syncEngine.resetForFullSync();
+                for (const p of selectedPipelines) {
+                    if (isDryRun) {
+                        await p.syncEngine.runDryRun();
+                    } else {
+                        if (isFullSync) {
+                            logger.warn(`[${p.label}] Initiating FULL synchronization...`);
+                            p.syncEngine.resetForFullSync();
+                        }
+                        logger.info(`[${p.label}] Executing manual synchronization cycle...`);
+                        const result = await p.syncEngine.runSyncCycle();
+                        logger.info(
+                            `[${p.label}] Sync finished. Processed ${result.recordsProcessed} records across ${result.batchesProcessed} batches.`
+                        );
                     }
-                    logger.info("Executing manual synchronization cycle...");
-                    const result = await syncEngine.runSyncCycle();
-                    logger.info(
-                        `Sync finished. Processed ${result.recordsProcessed} records across ${result.batchesProcessed} batches.`
-                    );
                 }
 
                 await db.disconnect();
-                stateManager.close();
+                closeAllStateManagers();
                 process.exit(0);
                 break;
             }
@@ -118,25 +190,31 @@ async function main() {
                     logger.error(`SQL Server Connection: FAILED - ${res.message}`);
                 }
                 await db.disconnect();
+                closeAllStateManagers();
                 process.exit(res.ok ? 0 : 1);
                 break;
             }
 
             case "test-vps": {
-                logger.info("Testing VPS API connection...");
-                const res = await apiClient.checkHealth();
-                if (res.ok) {
-                    logger.info(`VPS API Connection: SUCCESS (Status: ${res.status})`);
-                } else {
-                    logger.error(`VPS API Connection: FAILED - ${res.message}`);
+                let allOk = true;
+                for (const p of selectedPipelines) {
+                    logger.info(`[${p.label}] Testing API connection (${p.target.api.url})...`);
+                    const res = await p.apiClient.checkHealth();
+                    if (res.ok) {
+                        logger.info(`[${p.label}] API Connection: SUCCESS (Status: ${res.status})`);
+                    } else {
+                        logger.error(`[${p.label}] API Connection: FAILED - ${res.message}`);
+                        allOk = false;
+                    }
                 }
-                process.exit(res.ok ? 0 : 1);
+                closeAllStateManagers();
+                process.exit(allOk ? 0 : 1);
                 break;
             }
 
             case "start":
             default: {
-                logger.info("Starting eSSL Attendance Sync Agent Service...");
+                logger.info(`Starting eSSL Attendance Sync Agent Service with ${pipelines.length} target(s): ${pipelines.map((p) => p.label).join(", ")}`);
 
                 // Initial connection verification
                 try {
@@ -150,8 +228,10 @@ async function main() {
                     healthServer.start();
                 }
 
-                // Start continuous background polling
-                syncEngine.start();
+                // Start continuous background polling for all configured targets
+                for (const p of pipelines) {
+                    p.syncEngine.start();
+                }
                 break;
             }
         }

@@ -6,11 +6,13 @@ export class BatchSender {
     private apiClient: ApiClient;
     private deviceId: string;
     private logger: Logger;
+    private targetLabel: string;
 
-    constructor(apiClient: ApiClient, deviceId: string, logger: Logger) {
+    constructor(apiClient: ApiClient, deviceId: string, logger: Logger, targetLabel: string = "VPS") {
         this.apiClient = apiClient;
         this.deviceId = deviceId;
         this.logger = logger;
+        this.targetLabel = targetLabel;
     }
 
     /**
@@ -62,10 +64,10 @@ export class BatchSender {
             records,
         };
 
-        this.logger.info(`Sending batch of ${records.length} records to VPS`);
+        this.logger.info(`Sending batch of ${records.length} records to ${this.targetLabel}`);
         const response = await this.apiClient.sendBatch(payload);
         this.logger.info(
-            `VPS response: inserted=${response.inserted} duplicates=${response.duplicates} failed=${response.failed}`
+            `${this.targetLabel} response: inserted=${response.inserted} duplicates=${response.duplicates} failed=${response.failed}`
         );
 
         return response;

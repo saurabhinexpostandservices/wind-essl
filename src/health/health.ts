@@ -7,6 +7,14 @@ import { ApiClient } from "../api/api-client.js";
 import { Logger } from "../logging/logger.js";
 import { getDashboardHtml } from "../ui/dashboard.js";
 
+export interface HealthTargetPipeline {
+    id: string;
+    label: string;
+    stateManager: StateManager;
+    syncEngine: SyncEngine;
+    apiClient: ApiClient;
+}
+
 export class HealthServer {
     private server: http.Server | null = null;
     private config: AgentConfig;
@@ -15,6 +23,7 @@ export class HealthServer {
     private syncEngine: SyncEngine;
     private apiClient: ApiClient;
     private logger: Logger;
+    private targets: HealthTargetPipeline[];
 
     constructor(
         config: AgentConfig,
@@ -22,7 +31,8 @@ export class HealthServer {
         stateManager: StateManager,
         syncEngine: SyncEngine,
         apiClient: ApiClient,
-        logger: Logger
+        logger: Logger,
+        targets?: HealthTargetPipeline[]
     ) {
         this.config = config;
         this.db = db;
@@ -30,6 +40,9 @@ export class HealthServer {
         this.syncEngine = syncEngine;
         this.apiClient = apiClient;
         this.logger = logger;
+        this.targets = targets && targets.length > 0
+            ? targets
+            : [{ id: "primary", label: "ESS Access Manager", stateManager, syncEngine, apiClient }];
     }
 
     public start(): void {
@@ -55,6 +68,20 @@ export class HealthServer {
                     const state = this.stateManager.getState();
                     const status = await this.syncEngine.getStatus();
 
+                    const targetsHealth = await Promise.all(
+                        this.targets.map(async (t) => {
+                            const tState = t.stateManager.getState();
+                            const tStatus = await t.syncEngine.getStatus();
+                            return {
+                                id: t.id,
+                                label: t.label,
+                                lastSync: tState.lastSuccessfulSync,
+                                pending: tStatus.isSyncing,
+                                recordsSent: tState.totalSent,
+                            };
+                        })
+                    );
+
                     const healthData = {
                         status: isSqlConnected ? "ok" : "degraded",
                         sqlServer: isSqlConnected ? "connected" : "disconnected",
@@ -62,6 +89,7 @@ export class HealthServer {
                         lastSync: state.lastSuccessfulSync,
                         pending: status.isSyncing,
                         recordsSent: state.totalSent,
+                        targets: targetsHealth,
                     };
 
                     res.writeHead(200, { "Content-Type": "application/json" });
@@ -83,6 +111,23 @@ export class HealthServer {
                     const status = await this.syncEngine.getStatus();
                     const vpsHealth = await this.apiClient.checkHealth();
 
+                    const targetsStatus = await Promise.all(
+                        this.targets.map(async (t) => {
+                            const tState = t.stateManager.getState();
+                            const tStatus = await t.syncEngine.getStatus();
+                            const tHealth = await t.apiClient.checkHealth();
+                            return {
+                                id: t.id,
+                                label: t.label,
+                                vps: tHealth.ok ? "connected" : tHealth.message,
+                                lastSync: tState.lastSuccessfulSync,
+                                pending: tStatus.isSyncing,
+                                pendingCount: tStatus.pendingRecords,
+                                recordsSent: tState.totalSent,
+                            };
+                        })
+                    );
+
                     const fullStatus = {
                         status: "ok",
                         sqlServer: isSqlConnected ? "connected" : "disconnected",
@@ -92,6 +137,7 @@ export class HealthServer {
                         pending: status.isSyncing,
                         pendingCount: status.pendingRecords,
                         recordsSent: state.totalSent,
+                        targets: targetsStatus,
                     };
 
                     res.writeHead(200, { "Content-Type": "application/json" });
@@ -108,9 +154,17 @@ export class HealthServer {
 
                 // API: Trigger sync
                 if (method === "POST" && pathname === "/api/sync/run") {
-                    const result = await this.syncEngine.runSyncCycle();
+                    const results = await Promise.all(
+                        this.targets.map(async (t) => ({
+                            id: t.id,
+                            label: t.label,
+                            ...(await t.syncEngine.runSyncCycle()),
+                        }))
+                    );
+                    const totalBatches = results.reduce((sum, r) => sum + r.batchesProcessed, 0);
+                    const totalRecords = results.reduce((sum, r) => sum + r.recordsProcessed, 0);
                     res.writeHead(200, { "Content-Type": "application/json" });
-                    res.end(JSON.stringify(result));
+                    res.end(JSON.stringify({ batchesProcessed: totalBatches, recordsProcessed: totalRecords, targets: results }));
                     return;
                 }
 

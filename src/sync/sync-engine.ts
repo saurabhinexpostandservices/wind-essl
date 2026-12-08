@@ -16,6 +16,14 @@ export interface SyncEngineStatus {
     lastError: string | null;
 }
 
+export interface SyncEngineTargetOptions {
+    id?: string;
+    label?: string;
+    startDate?: string;
+    registeredOnly?: boolean;
+    employeeCodes?: string[];
+}
+
 export class SyncEngine {
     private config: AgentConfig;
     private db: SqlServerDatabase;
@@ -23,6 +31,10 @@ export class SyncEngine {
     private batchSender: BatchSender;
     private logger: Logger;
     private apiClient?: ApiClient;
+    private targetLabel: string;
+    private startDate: string;
+    private registeredOnly: boolean;
+    private employeeCodes: string[];
 
     private isRunning = false;
     private isSyncing = false;
@@ -38,7 +50,8 @@ export class SyncEngine {
         stateManager: StateManager,
         batchSender: BatchSender,
         logger: Logger,
-        apiClient?: ApiClient
+        apiClient?: ApiClient,
+        targetOptions?: SyncEngineTargetOptions
     ) {
         this.config = config;
         this.db = db;
@@ -46,6 +59,10 @@ export class SyncEngine {
         this.batchSender = batchSender;
         this.logger = logger;
         this.apiClient = apiClient;
+        this.targetLabel = targetOptions?.label || "VPS";
+        this.startDate = targetOptions?.startDate ?? config.sync.startDate ?? "";
+        this.registeredOnly = targetOptions?.registeredOnly ?? config.sync.registeredOnly;
+        this.employeeCodes = targetOptions?.employeeCodes ?? config.sync.employeeCodes ?? [];
     }
 
     private getCursor(): AttendanceCursor | null {
@@ -72,11 +89,11 @@ export class SyncEngine {
      * Get list of allowed employee codes (from config override or dynamic LMS API)
      */
     public async getAllowedEmployees(): Promise<string[]> {
-        if (this.config.sync.employeeCodes && this.config.sync.employeeCodes.length > 0) {
-            return this.config.sync.employeeCodes;
+        if (this.employeeCodes && this.employeeCodes.length > 0) {
+            return this.employeeCodes;
         }
 
-        if (!this.config.sync.registeredOnly || !this.apiClient) {
+        if (!this.registeredOnly || !this.apiClient) {
             return [];
         }
 
@@ -90,7 +107,7 @@ export class SyncEngine {
         if (codes && codes.length > 0) {
             this.cachedAllowedEmployees = codes;
             this.lastEmployeesFetch = now;
-            this.logger.info(`Targeted Sync: Filtering attendance strictly for ${codes.length} registered LMS employees.`);
+            this.logger.info(`[${this.targetLabel}] Targeted Sync: Filtering attendance strictly for ${codes.length} registered employees.`);
         }
         return this.cachedAllowedEmployees;
     }
@@ -99,21 +116,26 @@ export class SyncEngine {
      * Perform a dry run without sending data or updating state
      */
     public async runDryRun(): Promise<{ totalInDb: number; pendingCount: number; sampleBatchSize: number }> {
-        this.logger.info("Executing DRY RUN (No records will be sent to VPS, state will not change)");
+        this.logger.info(`[${this.targetLabel}] Executing DRY RUN (No records will be sent, state will not change)`);
         const total = await this.db.getTotalCount();
         const cursor = this.getCursor();
         const allowed = await this.getAllowedEmployees();
-        const startDate = this.config.sync.startDate || undefined;
+        const startDate = this.startDate || undefined;
+
+        if (this.registeredOnly && this.employeeCodes.length === 0 && allowed.length === 0) {
+            this.logger.warn(`[${this.targetLabel}] No active registered employees found; skipping dry run.`);
+            return { totalInDb: total, pendingCount: 0, sampleBatchSize: 0 };
+        }
 
         const pending = await this.db.getPendingCount(cursor, allowed, startDate);
         const sampleRows = await this.db.fetchBatch(Math.min(10, this.config.sync.batchSize), cursor, allowed, startDate);
 
-        this.logger.info(`Dry Run Summary: Total in DB: ${total} | Filtered Pending after cursor: ${pending}`);
+        this.logger.info(`[${this.targetLabel}] Dry Run Summary: Total in DB: ${total} | Filtered Pending after cursor: ${pending}`);
         if (allowed && allowed.length > 0) {
-            this.logger.info(`Filtering by ${allowed.length} registered LMS employees: ${allowed.slice(0, 10).join(", ")}${allowed.length > 10 ? "..." : ""}`);
+            this.logger.info(`[${this.targetLabel}] Filtering by ${allowed.length} registered employees: ${allowed.slice(0, 10).join(", ")}${allowed.length > 10 ? "..." : ""}`);
         }
         if (startDate) {
-            this.logger.info(`Filtering attendance records starting after: ${startDate}`);
+            this.logger.info(`[${this.targetLabel}] Filtering attendance records starting after: ${startDate}`);
         }
         if (sampleRows.length > 0) {
             this.logger.info(`Preview of first ${sampleRows.length} pending records:`);
@@ -157,7 +179,11 @@ export class SyncEngine {
 
         try {
             const allowed = await this.getAllowedEmployees();
-            const startDate = this.config.sync.startDate || undefined;
+            if (this.registeredOnly && this.employeeCodes.length === 0 && allowed.length === 0) {
+                this.logger.warn(`[${this.targetLabel}] No active registered employees found; skipping sync cycle.`);
+                return { batchesProcessed: 0, recordsProcessed: 0 };
+            }
+            const startDate = this.startDate || undefined;
 
             while (true) {
                 const cursor = this.getCursor();
@@ -180,10 +206,10 @@ export class SyncEngine {
                 batchesCount++;
                 this.currentBatchCount = batchesCount;
                 this.logger.info(
-                    `Fetched batch #${batchesCount} containing ${rows.length} records from dbo.GREYTIP`
+                    `[${this.targetLabel}] Fetched batch #${batchesCount} containing ${rows.length} records from dbo.GREYTIP`
                 );
 
-                // Send to VPS - CRITICAL: Cursor is only advanced AFTER VPS responds successfully
+                // Send to target - CRITICAL: Cursor is only advanced AFTER target responds successfully
                 const vpsResponse = await this.batchSender.send(rows);
 
                 if (vpsResponse.success || vpsResponse.failed === 0) {
@@ -199,7 +225,7 @@ export class SyncEngine {
                     );
                     totalRecordsCycle += rows.length;
                 } else {
-                    const errMsg = `VPS reported batch failure: failed=${vpsResponse.failed}`;
+                    const errMsg = `${this.targetLabel} reported batch failure: failed=${vpsResponse.failed}`;
                     this.logger.error(errMsg);
                     this.lastError = errMsg;
                     // Do NOT advance cursor
@@ -234,7 +260,7 @@ export class SyncEngine {
     public start(): void {
         if (this.isRunning) return;
         this.isRunning = true;
-        this.logger.info(`Starting Continuous Sync Engine (Interval: ${this.config.sync.intervalMs / 1000}s)`);
+        this.logger.info(`[${this.targetLabel}] Starting Continuous Sync Engine (Interval: ${this.config.sync.intervalMs / 1000}s)`);
 
         const poll = async () => {
             if (!this.isRunning) return;
@@ -272,8 +298,10 @@ export class SyncEngine {
         try {
             if (await this.db.isConnected()) {
                 const allowed = await this.getAllowedEmployees();
-                const startDate = this.config.sync.startDate || undefined;
-                pending = await this.db.getPendingCount(this.getCursor(), allowed, startDate);
+                if (!(this.registeredOnly && this.employeeCodes.length === 0 && allowed.length === 0)) {
+                    const startDate = this.startDate || undefined;
+                    pending = await this.db.getPendingCount(this.getCursor(), allowed, startDate);
+                }
             }
         } catch {
             // Ignore status query failure

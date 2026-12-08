@@ -47,10 +47,12 @@ export class ApiError extends Error {
 export class ApiClient {
     private config: AgentConfig["api"];
     private logger: Logger;
+    private targetLabel: string;
 
-    constructor(config: AgentConfig["api"], logger: Logger) {
+    constructor(config: AgentConfig["api"], logger: Logger, targetLabel: string = "VPS") {
         this.config = config;
         this.logger = logger;
+        this.targetLabel = targetLabel;
     }
 
     /**
@@ -74,7 +76,7 @@ export class ApiClient {
 
             if (res.ok) {
                 const data: any = await res.json();
-                return { ok: true, status: data.status || "ok" };
+                return { ok: true, status: data.status || data.data?.status || "ok" };
             }
             return { ok: false, message: `HTTP ${res.status}: ${res.statusText}` };
         } catch (err: any) {
@@ -93,7 +95,7 @@ export class ApiClient {
             attempt++;
             try {
                 this.logger.debug(
-                    `Sending batch of ${payload.records.length} records to VPS (Attempt ${attempt}/${this.config.maxRetries})`
+                    `Sending batch of ${payload.records.length} records to ${this.targetLabel} (Attempt ${attempt}/${this.config.maxRetries})`
                 );
 
                 const controller = new AbortController();
@@ -123,7 +125,7 @@ export class ApiClient {
                         parsed = { message: errText };
                     }
 
-                    const errMsg = `VPS rejected request with HTTP ${response.status}: ${parsed.message || errText}`;
+                    const errMsg = `${this.targetLabel} rejected request with HTTP ${response.status}: ${parsed.message || errText}`;
                     this.logger.error(errMsg);
                     throw new ApiError(errMsg, response.status, false);
                 }
@@ -131,23 +133,32 @@ export class ApiClient {
                 // Transient server errors (500, 502, 503, 504, 408, 429)
                 if (!response.ok) {
                     const errText = await response.text();
-                    const errMsg = `VPS returned transient HTTP ${response.status}: ${errText}`;
+                    const errMsg = `${this.targetLabel} returned transient HTTP ${response.status}: ${errText}`;
                     this.logger.warn(errMsg);
                     throw new ApiError(errMsg, response.status, true);
                 }
 
-                const result = (await response.json()) as AttendanceBatchResponse;
+                const raw: any = await response.json();
+                const details = raw.details ?? raw.data;
+                const result: AttendanceBatchResponse = {
+                    success: Boolean(raw.success),
+                    received: raw.received ?? details?.totalReceived ?? payload.records.length,
+                    inserted: raw.inserted ?? details?.insertedCount ?? 0,
+                    duplicates: raw.duplicates ?? details?.duplicateCount ?? 0,
+                    failed: raw.failed ?? details?.failedCount ?? 0,
+                    details,
+                };
                 return result;
             } catch (err: any) {
                 const isRetryable = err instanceof ApiError ? err.isRetryable : true;
 
                 if (!isRetryable || attempt >= this.config.maxRetries) {
-                    this.logger.error(`VPS communication failed definitively after ${attempt} attempts`, err);
+                    this.logger.error(`${this.targetLabel} communication failed definitively after ${attempt} attempts`, err);
                     throw err;
                 }
 
                 this.logger.warn(
-                    `Transient VPS failure: ${err?.message || err}. Retrying in ${delayMs / 1000}s... (Attempt ${attempt}/${this.config.maxRetries})`
+                    `Transient ${this.targetLabel} failure: ${err?.message || err}. Retrying in ${delayMs / 1000}s... (Attempt ${attempt}/${this.config.maxRetries})`
                 );
 
                 await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -184,13 +195,13 @@ export class ApiClient {
                 const list = (Array.isArray(codes) ? codes : [])
                     .map((c: any) => String(c).trim().toUpperCase())
                     .filter(Boolean);
-                this.logger.info(`Fetched ${list.length} active registered employee codes from LMS.`);
+                this.logger.info(`Fetched ${list.length} active registered employee codes from ${this.targetLabel}.`);
                 return list;
             }
-            this.logger.warn(`Failed to fetch active LMS employees from VPS: HTTP ${res.status}`);
+            this.logger.warn(`Failed to fetch active employees from ${this.targetLabel}: HTTP ${res.status}`);
             return [];
         } catch (err: any) {
-            this.logger.warn(`Could not reach VPS active-employees endpoint: ${err?.message || err}`);
+            this.logger.warn(`Could not reach ${this.targetLabel} active-employees endpoint: ${err?.message || err}`);
             return [];
         }
     }

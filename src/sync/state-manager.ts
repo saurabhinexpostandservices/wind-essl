@@ -22,7 +22,7 @@ export class StateManager {
     private state: SyncState;
     private logger: Logger;
 
-    constructor(dataDir: string, logger: Logger) {
+    constructor(dataDir: string, logger: Logger, targetId: string = "primary") {
         this.logger = logger;
         const resolvedDataDir = path.resolve(dataDir);
 
@@ -30,8 +30,9 @@ export class StateManager {
             fs.mkdirSync(resolvedDataDir, { recursive: true });
         }
 
-        this.jsonFilePath = path.join(resolvedDataDir, "sync-state.json");
-        this.dbFilePath = path.join(resolvedDataDir, "sync-state.db");
+        const suffix = targetId && targetId !== "primary" ? `-${targetId}` : "";
+        this.jsonFilePath = path.join(resolvedDataDir, `sync-state${suffix}.json`);
+        this.dbFilePath = path.join(resolvedDataDir, `sync-state${suffix}.db`);
 
         this.state = this.getDefaultState();
         this.initSqlite();
