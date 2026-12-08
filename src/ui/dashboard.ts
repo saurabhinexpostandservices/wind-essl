@@ -158,8 +158,18 @@ export function getDashboardHtml(): string {
         <div class="actions">
             <button class="btn-primary" onclick="triggerSync()">Run Sync Now</button>
             <button class="btn-secondary" onclick="testSql()">Test SQL Connection</button>
-            <button class="btn-secondary" onclick="testVps()">Test VPS Connection</button>
+            <button class="btn-secondary" onclick="testVps()">Test API Connections</button>
             <button class="btn-secondary" onclick="refreshData()">Refresh Status</button>
+        </div>
+
+        <div class="panel">
+            <div class="panel-header">
+                <span>Configured Sync Targets</span>
+                <span id="targets-count" style="font-size: 0.75rem; color: var(--text-muted); font-weight: 600;">1 target</span>
+            </div>
+            <div class="panel-body">
+                <div id="targets-grid" class="grid" style="margin-bottom: 0;"></div>
+            </div>
         </div>
 
         <div class="panel">
@@ -201,6 +211,42 @@ export function getDashboardHtml(): string {
                 document.getElementById('pending-records').textContent = (data.pendingCount || 0).toLocaleString();
                 document.getElementById('sync-state-mode').textContent = data.pending ? 'Syncing...' : 'Idle';
 
+                const targets = Array.isArray(data.targets) ? data.targets : [];
+                document.getElementById('targets-count').textContent = targets.length + (targets.length === 1 ? ' target' : ' targets');
+                const targetsGrid = document.getElementById('targets-grid');
+                targetsGrid.innerHTML = '';
+                targets.forEach((t) => {
+                    const isOnline = t.vps === 'connected';
+                    const card = document.createElement('div');
+                    card.className = 'card';
+                    card.style.boxShadow = 'none';
+
+                    const title = document.createElement('div');
+                    title.className = 'card-title';
+                    title.textContent = t.label + ' (' + t.id + ')';
+
+                    const statusEl = document.createElement('div');
+                    statusEl.className = 'card-val';
+                    statusEl.style.fontSize = '1.1rem';
+                    statusEl.style.color = isOnline ? 'var(--success)' : 'var(--danger)';
+                    statusEl.textContent = isOnline ? 'Online' : (t.vps || 'Offline');
+
+                    const statsEl = document.createElement('div');
+                    statsEl.style.fontSize = '0.75rem';
+                    statsEl.style.color = 'var(--text-muted)';
+                    statsEl.style.marginTop = '6px';
+                    const lastSyncText = t.lastSync ? new Date(t.lastSync).toLocaleTimeString() : 'Never';
+                    statsEl.textContent =
+                        'Sent: ' + (t.recordsSent || 0).toLocaleString() +
+                        ' | Pending: ' + (t.pendingCount || 0).toLocaleString() +
+                        ' | Last: ' + lastSyncText;
+
+                    card.appendChild(title);
+                    card.appendChild(statusEl);
+                    card.appendChild(statsEl);
+                    targetsGrid.appendChild(card);
+                });
+
                 fetchLogs();
             } catch (err) {
                 console.error(err);
@@ -233,13 +279,20 @@ export function getDashboardHtml(): string {
 
         async function testVps() {
             try {
-                showMsg('Testing VPS API connection...', false);
+                showMsg('Testing API connections...', false);
                 const res = await fetch('/api/test/vps', { method: 'POST' });
                 const data = await res.json();
-                showMsg(data.ok ? 'VPS connection successful: status=' + data.status : 'VPS connection failed: ' + data.message, !data.ok);
+                if (Array.isArray(data.targets) && data.targets.length > 0) {
+                    const summary = data.targets
+                        .map((t) => t.label + ': ' + (t.ok ? 'Online' : (t.message || 'Failed')))
+                        .join(' | ');
+                    showMsg(summary, !data.ok);
+                } else {
+                    showMsg(data.ok ? 'VPS connection successful: status=' + data.status : 'VPS connection failed: ' + data.message, !data.ok);
+                }
                 refreshData();
             } catch (err) {
-                showMsg('VPS test request failed: ' + err.message, true);
+                showMsg('API test request failed: ' + err.message, true);
             }
         }
 

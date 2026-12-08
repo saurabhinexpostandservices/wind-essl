@@ -176,11 +176,30 @@ export class HealthServer {
                     return;
                 }
 
-                // API: Test VPS
+                // API: Test VPS (all configured targets)
                 if (method === "POST" && pathname === "/api/test/vps") {
-                    const result = await this.apiClient.checkHealth();
+                    const results = await Promise.all(
+                        this.targets.map(async (t) => ({
+                            id: t.id,
+                            label: t.label,
+                            ...(await t.apiClient.checkHealth()),
+                        }))
+                    );
+                    const allOk = results.every((r) => r.ok);
+                    const primary = results[0];
+                    const failedLabels = results
+                        .filter((r) => !r.ok)
+                        .map((r) => `${r.label}: ${r.message || "unreachable"}`)
+                        .join("; ");
                     res.writeHead(200, { "Content-Type": "application/json" });
-                    res.end(JSON.stringify(result));
+                    res.end(
+                        JSON.stringify({
+                            ok: allOk,
+                            status: primary?.status,
+                            message: allOk ? "All targets connected" : failedLabels,
+                            targets: results,
+                        })
+                    );
                     return;
                 }
 
